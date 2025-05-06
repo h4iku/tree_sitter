@@ -1,5 +1,8 @@
 #include "tree.h"
 #include "common.h"
+#include "ruby/internal/arithmetic/int.h"
+#include "ruby/internal/error.h"
+#include "ruby/internal/globals.h"
 #include "tree_sitter/api.h"
 #include <wctype.h>
 #include "language_ids.h"
@@ -1099,16 +1102,35 @@ rb_tree_path_fetch(VALUE self, VALUE rb_index) {
   }
 
 static VALUE
-rb_tree_path_to_s(VALUE self)
+rb_tree_path_to_s(int argc, VALUE *argv, VALUE self)
 {
   TreePath* tree_path;
   TypedData_Get_Struct(self, TreePath, &tree_path_type, tree_path);
 
   Language *language = rb_tree_language_(tree_path->rb_tree);
+  uint32_t start;
+
+  if(argc == 1) {
+    int arg0 = RB_FIX2INT(argv[0]);
+    if(arg0 > 0) {
+      start = (uint32_t) arg0;
+    } else {
+      start = (uint32_t) tree_path->len + arg0;
+    }
+  } else if(argc == 0) {
+    start = 0;
+  } else {
+    rb_error_arity(argc, 0, 1);
+    return Qnil;
+  }
+
+  if(start >= tree_path->len) {
+    return Qnil;
+  }
 
   VALUE rb_buf = rb_str_buf_new(256);
 
-  for(uint32_t i = 0; i < tree_path->len; i++) {
+  for(uint32_t i = start; i < tree_path->len; i++) {
     TreePathNode path_node = tree_path->nodes[i];
 
     rb_str_cat2(rb_buf, "/");
@@ -1343,7 +1365,7 @@ init_tree()
   rb_define_method(rb_cTreePath, "__find_by_type__", rb_tree_path_find_by_type, 3);
   rb_define_method(rb_cTreePath, "last", rb_tree_path_last, 0);
   rb_define_method(rb_cTreePath, "first", rb_tree_path_first, 0);
-  rb_define_method(rb_cTreePath, "to_s", rb_tree_path_to_s, 0);
+  rb_define_method(rb_cTreePath, "to_s", rb_tree_path_to_s, -1);
 
   VALUE rb_cQuery = rb_define_class_under(rb_cTree, "Query", rb_cObject);
   rb_define_singleton_method(rb_cQuery, "new", rb_query_new, 1);

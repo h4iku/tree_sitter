@@ -28,7 +28,7 @@ static ID id_byte_range;
 static ID id_children;
 static ID id_field;
 static ID id_text;
-static ID id_star;
+static ID id_padding;
 static ID id_plus;
 static ID id_minus;
 
@@ -1529,7 +1529,7 @@ typedef struct {
 } ShiftRegister;
 
 static PQAtom
-pq_atom_empty() {
+pq_atom_empty(void) {
   return (PQAtom) {.field_id = 0, .node_symbol = 0, .empty = true};
 }
 
@@ -1546,7 +1546,11 @@ shift_register_init(ShiftRegister *shift_register, unsigned size, PQAtom *data) 
   if(data) {
     shift_register->data = data;
     shift_register->free = false;
-  } else {
+  } else if(size == 0) {
+    shift_register->data = NULL;
+    shift_register->free = false;
+  }
+  else {
     shift_register->data = RB_ALLOC_N(PQAtom, size);
     shift_register->free = true;
   }
@@ -1600,8 +1604,8 @@ shift_register_get(ShiftRegister *shift_register, unsigned idx) {
 //       }
 //     } else {
 //       if(atom.empty) {
-//         rb_ary_push(rb_ary, RB_ID2SYM(id_star));
-//         rb_ary_push(rb_ary, RB_ID2SYM(id_star));
+//         rb_ary_push(rb_ary, RB_ID2SYM(id_padding));
+//         rb_ary_push(rb_ary, RB_ID2SYM(id_padding));
 //       } else {
 //         language_symbol2id(language, (TSSymbol) )
 //         rb_ary_push(rb_ary, RB_INT2FIX(atom.field_id));
@@ -1634,7 +1638,7 @@ typedef enum {
 } PQAction;
 
 static void
-pq_action_to_rb_ary(VALUE rb_ary, PQAction action, bool raw) {
+pq_action_push_to_rb_ary(VALUE rb_ary, PQAction action, bool raw) {
   if(action != PQ_ACTION_NONE) {
     if(raw) {
       rb_ary_push(rb_ary, RB_INT2FIX(action));
@@ -1654,23 +1658,33 @@ pq_action_to_rb_ary(VALUE rb_ary, PQAction action, bool raw) {
 }
 
 static void
-pq_atom_to_rb_ary(PQAtom atom, VALUE rb_ary, Language *language, bool raw, PQAction action) {
+pq_atom_push_to_rb_ary(PQAtom atom, VALUE rb_ary, Language *language, bool raw, bool pairs, PQAction action) {
+  VALUE rb_first;
+  VALUE rb_second;
+
   if(raw) {
     if(atom.empty) {
-      rb_ary_push(rb_ary, RB_INT2FIX(-1));
-      rb_ary_push(rb_ary, RB_INT2FIX(-1));
+      rb_first = RB_INT2FIX(-1);
+      rb_second = rb_first;
     } else {
-      rb_ary_push(rb_ary, atom.field_id == 0 ? RB_INT2FIX(-1) : RB_INT2FIX(atom.field_id));
-      rb_ary_push(rb_ary, RB_INT2FIX(atom.node_symbol));
+      rb_first = RB_INT2FIX(atom.field_id);
+      rb_second = rb_first;
     }
   } else {
     if(atom.empty) {
-      rb_ary_push(rb_ary, Qnil);
-      rb_ary_push(rb_ary, Qnil);
+        rb_first = RB_ID2SYM(id_padding);
+        rb_second = rb_first;
     } else {
-      rb_ary_push(rb_ary, atom.field_id == 0 ? Qnil : RB_ID2SYM( language_field2id(language, (TSFieldId) atom.field_id)));
-      rb_ary_push(rb_ary, RB_ID2SYM(language_symbol2id(language, (TSSymbol) atom.node_symbol)));
+      rb_first = atom.field_id == 0 ? Qnil : RB_ID2SYM( language_field2id(language, (TSFieldId) atom.field_id));
+      rb_second = RB_ID2SYM(language_symbol2id(language, (TSSymbol) atom.node_symbol));
     }
+  }
+
+  if(pairs) {
+    rb_ary_push(rb_ary, rb_assoc_new(rb_first, rb_second));
+  } else {
+    rb_ary_push(rb_ary, rb_first);
+    rb_ary_push(rb_ary, rb_second);
   }
 }
 
@@ -1691,19 +1705,19 @@ pq_atom_to_rb_ary(PQAtom atom, VALUE rb_ary, Language *language, bool raw, PQAct
 // }
 
 static VALUE
-rb_new_pq_gram_ary_from_shift_registers(ShiftRegister *anc, ShiftRegister *sib, Language *language, bool raw, PQAction action) {
+rb_new_pq_gram_ary_from_shift_registers(ShiftRegister *anc, ShiftRegister *sib, Language *language, bool raw, bool pairs, PQAction action) {
   VALUE rb_ary = rb_ary_new_capa(anc->size + sib->size);
 
-  pq_action_to_rb_ary(rb_ary, action, raw);
+  pq_action_push_to_rb_ary(rb_ary, action, raw);
 
   for(size_t i = 0; i < anc->size; i++) {
     PQAtom atom = shift_register_get(anc, i);
-    pq_atom_to_rb_ary(atom, rb_ary, language, raw, action);
+    pq_atom_push_to_rb_ary(atom, rb_ary, language, raw, pairs, action);
   }
 
   for(size_t i = 0; i < sib->size; i++) {
     PQAtom atom = shift_register_get(sib, i);
-    pq_atom_to_rb_ary(atom, rb_ary, language, raw, action);
+    pq_atom_push_to_rb_ary(atom, rb_ary, language, raw, pairs, action);
   }
   return rb_ary;
 }
@@ -1714,54 +1728,63 @@ typedef struct {
   ShiftRegister *anc;
   unsigned q;
   bool raw;
+  bool pairs;
   PQAction action;
-  unsigned max_depth;
+  int max_depth;
 } PQProfileContext;
 
+#define SIB_ALLOCA_MAX 8
+
 static void
-node_pq_profile(PQProfileContext *ctx, TSTreeCursor *cursor, TSNode node, unsigned depth)
+node_pq_profile(PQProfileContext *ctx, TSTreeCursor *cursor, TSNode node, bool only_named, int depth)
 {
-  TSSymbol node_symbol = ts_node_symbol(node);
   uint32_t child_count = ts_node_child_count(node);
-  TSFieldId field_id = ts_tree_cursor_current_field_id(cursor);
   ShiftRegister sib;
 
-  shift_register_shift(ctx->anc, (PQAtom){.node_symbol = node_symbol, .field_id = field_id, .empty = false});
+  if(depth != 0) {
+    TSFieldId field_id = ts_tree_cursor_current_field_id(cursor);
+    TSSymbol node_symbol = ts_node_symbol(node);
+    shift_register_shift(ctx->anc, (PQAtom){.node_symbol = node_symbol, .field_id = field_id, .empty = false});
+  }
 
   PQAtom *sib_data = NULL;
-  if(ctx->q <= 8) {
+  if(ctx->q > 0 && ctx->q <= SIB_ALLOCA_MAX) {
     sib_data = ALLOCA_N(PQAtom, ctx->q);
   }
   shift_register_init(&sib, ctx->q, sib_data);
 
   if(child_count == 0 || depth == ctx->max_depth) {
-    VALUE rb_pq_gram = rb_new_pq_gram_ary_from_shift_registers(ctx->anc, &sib, ctx->tree->language, ctx->raw, ctx->action);
+    VALUE rb_pq_gram = rb_new_pq_gram_ary_from_shift_registers(ctx->anc, &sib, ctx->tree->language, ctx->raw, ctx->pairs, ctx->action);
     rb_ary_push(ctx->rb_ary, rb_pq_gram);
   } else {
     if(ts_tree_cursor_goto_first_child(cursor)) {
       do {
         TSNode child_node = ts_tree_cursor_current_node(cursor);
-        if(ts_node_is_named(child_node)) {
+        if(!only_named || ts_node_is_named(child_node)) {
           TSTreeCursor child_cursor = ts_tree_cursor_copy(cursor);
           TSSymbol child_symbol = ts_node_symbol(child_node);
           TSFieldId child_field_id = ts_tree_cursor_current_field_id(&child_cursor);
-          shift_register_shift(&sib, (PQAtom){.node_symbol = child_symbol, .field_id = child_field_id, .empty = false});
-          VALUE rb_pq_gram = rb_new_pq_gram_ary_from_shift_registers(ctx->anc, &sib, ctx->tree->language, ctx->raw, ctx->action);
+          if(ctx->q > 0) {
+            shift_register_shift(&sib, (PQAtom){.node_symbol = child_symbol, .field_id = child_field_id, .empty = false});
+          }
+          VALUE rb_pq_gram = rb_new_pq_gram_ary_from_shift_registers(ctx->anc, &sib, ctx->tree->language, ctx->raw, ctx->pairs, ctx->action);
           rb_ary_push(ctx->rb_ary, rb_pq_gram);
-          node_pq_profile(ctx,&child_cursor, child_node, depth + 1);
+          if(ctx->max_depth == -1 || depth + 1 <= ctx->max_depth) {
+            node_pq_profile(ctx,&child_cursor, child_node, only_named, depth + 1);
+          }
           ts_tree_cursor_delete(&child_cursor);
         }
       } while(ts_tree_cursor_goto_next_sibling(cursor));
     }
 
-    for(size_t k = 0; k < ctx->q - 1; k++) {
-      shift_register_shift(&sib, pq_atom_empty());
-      VALUE rb_pq_gram = rb_new_pq_gram_ary_from_shift_registers(ctx->anc, &sib, ctx->tree->language, ctx->raw, ctx->action);
-      rb_ary_push(ctx->rb_ary, rb_pq_gram);
+    if(ctx->q > 0) {
+      for(size_t k = 0; k < ctx->q - 1; k++) {
+        shift_register_shift(&sib, pq_atom_empty());
+        VALUE rb_pq_gram = rb_new_pq_gram_ary_from_shift_registers(ctx->anc, &sib, ctx->tree->language, ctx->raw, ctx->pairs, ctx->action);
+        rb_ary_push(ctx->rb_ary, rb_pq_gram);
+      }
     }
-
   }
-
 
   shift_register_destroy(&sib);
 }
@@ -1788,21 +1811,22 @@ find_field_id(TSNode parent, TSNode child) {
 
 
 void
-rb_node_pq_profile_(TSNode node, Tree *tree, PQAction action, VALUE rb_p, VALUE rb_q, VALUE rb_include_root_ancestors, VALUE rb_raw, VALUE rb_max_depth, VALUE rb_profile)
+rb_node_pq_profile_(TSNode node, Tree *tree, PQAction action, VALUE rb_p, VALUE rb_q, VALUE rb_include_root_ancestors, VALUE rb_raw, VALUE rb_pairs, VALUE rb_only_named, VALUE rb_max_depth, VALUE rb_profile)
 {
   Check_Type(rb_p, T_FIXNUM);
   Check_Type(rb_q, T_FIXNUM);
 
+  //NOTE: p is number of parent nodes (excluding!) the focal node
+  //      q is number of child nodes, both p and q can be zero (i.e., focal node only)
+
   unsigned p = RB_NUM2USHORT(rb_p);
   unsigned q = RB_NUM2USHORT(rb_q);
 
-  if(!(p > 1 && q > 1)) {
-    rb_raise(rb_eArgError, "p and q must be > 1");
-    return;
-  }
-
   bool include_root_ancestors = RTEST(rb_include_root_ancestors);
   bool raw = RTEST(rb_raw);
+  bool pairs = RTEST(rb_pairs);
+  bool only_named = RTEST(rb_only_named);
+
   int max_depth;
   if(RB_NIL_P(rb_max_depth)) {
     max_depth = -1;
@@ -1811,32 +1835,37 @@ rb_node_pq_profile_(TSNode node, Tree *tree, PQAction action, VALUE rb_p, VALUE 
   }
 
   ShiftRegister anc;
-  shift_register_init(&anc, p, NULL);
+  shift_register_init(&anc, p + 1, NULL);
 
-  if(include_root_ancestors && p > 1) {
+  if(include_root_ancestors && p > 0) {
     PQAtom *stack;
-    bool heap = p - 1 > 10;
+    bool heap = p > 10;
     if(heap) {
-      stack = RB_ALLOC_N(PQAtom, p - 1);
+      stack = RB_ALLOC_N(PQAtom, p);
     } else {
-      stack = ALLOCA_N(PQAtom, p - 1);
+      stack = ALLOCA_N(PQAtom, p);
     }
     size_t stack_len = 0;
 
     TSNode child = node;
-    for(size_t i = 0; i < p - 1; i++) {
+    TSFieldId field_id = 0;
+    for(size_t i = 0; i < p + 1; i++) {
       TSNode parent = ts_node_parent(child);
-      if(!ts_node_is_null(parent)) {
-        uint16_t field_id = find_field_id(parent, child);
-        uint16_t node_symbol = ts_node_symbol(parent);
-        stack[stack_len] = (PQAtom){.node_symbol = node_symbol, .field_id = field_id, .empty = false};
-        stack_len++;
+      uint16_t node_symbol = ts_node_symbol(child);
+      bool have_parent = !ts_node_is_null(parent);
+      if(have_parent) {
+        field_id = find_field_id(parent, child);
+      } else {
+        field_id = 0;
+      }
+      stack[stack_len] = (PQAtom){.node_symbol = node_symbol, .field_id = field_id, .empty = false};
+      stack_len++;
+      if(have_parent) {
         child = parent;
       } else {
         break;
       }
     }
-
     // shift them onto register in reverse order
     for(ssize_t i = stack_len - 1; i >= 0; i--) {
       shift_register_shift(&anc, stack[i]);
@@ -1845,7 +1874,12 @@ rb_node_pq_profile_(TSNode node, Tree *tree, PQAction action, VALUE rb_p, VALUE 
     if(heap) {
       xfree(stack);
     }
+  } else {
+    TSSymbol node_symbol = ts_node_symbol(node);
+    TSFieldId field_id = 0; // we don't know the field_id, i.e., node handled as a root with no field_id
+    shift_register_shift(&anc, (PQAtom){.node_symbol = node_symbol, .field_id = field_id, .empty = false});
   }
+
 
   PQProfileContext ctx = {
     .tree = tree,
@@ -1853,26 +1887,27 @@ rb_node_pq_profile_(TSNode node, Tree *tree, PQAction action, VALUE rb_p, VALUE 
     .anc = &anc,
     .q = q,
     .raw = raw,
+    .pairs = pairs,
     .action = action,
     .max_depth = max_depth
   };
 
   TSTreeCursor cursor = ts_tree_cursor_new(node);
-  node_pq_profile(&ctx, &cursor, node, 0);
+  node_pq_profile(&ctx, &cursor, node, only_named, 0);
   ts_tree_cursor_delete(&cursor);
 
   shift_register_destroy(&anc);
 }
 
 static VALUE
-rb_node_pq_profile(VALUE self, VALUE rb_p, VALUE rb_q, VALUE rb_include_root_ancestors, VALUE rb_raw, VALUE rb_max_depth)
+rb_node_pq_profile(VALUE self, VALUE rb_p, VALUE rb_q, VALUE rb_include_root_ancestors, VALUE rb_raw, VALUE rb_pairs, VALUE rb_only_named, VALUE rb_max_depth)
 {
   AstNode *node;
   TypedData_Get_Struct(self, AstNode, &node_type, node);
 
   Tree *tree = node_get_tree(node);
   VALUE rb_profile = rb_ary_new_capa(32);
-  rb_node_pq_profile_(node->ts_node, tree, PQ_ACTION_NONE, rb_p, rb_q, rb_include_root_ancestors, rb_raw, rb_max_depth, rb_profile);
+  rb_node_pq_profile_(node->ts_node, tree, PQ_ACTION_NONE, rb_p, rb_q, rb_include_root_ancestors, rb_raw, rb_pairs, rb_only_named, rb_max_depth, rb_profile);
   return rb_profile;
 }
 
@@ -1961,7 +1996,7 @@ void init_node(void)
   id_children = rb_intern("children");
   id_field = rb_intern("field");
   id_text = rb_intern("text");
-  id_star = rb_intern("*");
+  id_padding = rb_intern("_");
   id_plus = rb_intern("+");
   id_minus = rb_intern("-");
 
@@ -2012,7 +2047,7 @@ void init_node(void)
   rb_define_method(rb_cNode, "text?", rb_node_text_p, -1);
   rb_define_method(rb_cNode, "type?", rb_node_type_p, -1);
   rb_define_method(rb_cNode, "comment?", rb_node_comment_p, 0);
-  rb_define_method(rb_cNode, "__pq_profile__", rb_node_pq_profile, 5);
+  rb_define_method(rb_cNode, "__pq_profile__", rb_node_pq_profile, 7);
 
   rb_cPoint = rb_define_class_under(rb_cNode, "Point", rb_cObject);
   rb_undef_alloc_func(rb_cPoint);
